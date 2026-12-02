@@ -1,6 +1,7 @@
 import { createClient as createAdminClient, type SupabaseClient } from '@supabase/supabase-js'
 import { createClient as createAuthClient } from '@/lib/supabase/server'
 import { NextResponse } from 'next/server'
+import { schoolDate, SCHOOL_TZ } from '@/lib/daily-overrides'
 
 export const runtime = 'nodejs'
 export const dynamic = 'force-dynamic'
@@ -100,6 +101,43 @@ async function clearSlot(admin: SupabaseClient, slot: IncomingSlot) {
   return error ? error.message : null
 }
 
+async function syncTodayDailyOverrides(
+  admin: SupabaseClient,
+  todayChanges: IncomingSlot[],
+) {
+  if (todayChanges.length === 0) return
+  const dateStr = schoolDate()
+  const { data: rows, error } = await admin
+    .from('daily_schedules')
+    .select('id, periods')
+    .eq('date', dateStr)
+  if (error || !rows || rows.length === 0) return
+
+  for (const row of rows) {
+    const existing = Array.isArray(row.periods)
+      ? (row.periods as Array<{ periodTime?: string; subject?: string }>)
+      : []
+    const map = new Map<string, string>()
+    for (const p of existing) {
+      if (p && typeof p.periodTime === 'string') {
+        map.set(p.periodTime, typeof p.subject === 'string' ? p.subject : '')
+      }
+    }
+    for (const c of todayChanges) {
+      if (c.subject) map.set(c.periodTime, c.subject)
+      else map.set(c.periodTime, '')
+    }
+    const nextPeriods = Array.from(map.entries()).map(([periodTime, subject]) => ({
+      periodTime,
+      subject,
+    }))
+    await admin
+      .from('daily_schedules')
+      .update({ periods: nextPeriods, reviewed_at: new Date().toISOString() })
+      .eq('id', row.id)
+  }
+}
+
 export async function GET() {
   try {
     const admin = getAdmin()
@@ -169,6 +207,20 @@ export async function POST(request: Request) {
           cleared: cleared.length,
         },
         { status: 500 },
+      )
+    }
+
+    // Keep today's daily_schedules row(s) in sync with any slots edit for today
+    // (from /timetable or the ESP32), otherwise applyDailyOverrides in /api/status
+    // would overwrite the new slots value with a stale daily snapshot.
+    const todayWeekday = new Intl.DateTimeFormat('en-US', {
+      timeZone: SCHOOL_TZ,
+      weekday: 'short',
+    }).format(new Date())
+    const todayChanges = [...written, ...cleared].filter((s) => s.day === todayWeekday)
+    if (todayChanges.length > 0) {
+      await syncTodayDailyOverrides(admin, todayChanges).catch((e) =>
+        console.error('daily_schedules sync failed (non-fatal):', e),
       )
     }
 
