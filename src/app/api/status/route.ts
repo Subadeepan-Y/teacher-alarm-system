@@ -99,11 +99,17 @@ export async function GET(request: Request) {
 
     // 2. Periods already marked present today, so the ESP can show "Present"
     //    and skip the alert instead of always flagging late.
-    const { data: attData } = await supabase
-      .from('attendance')
-      .select('period_time')
-      .eq('day', today)
+    const [{ data: attData }, { data: profData }] = await Promise.all([
+      supabase.from('attendance').select('period_time').eq('day', today),
+      supabase.from('profiles').select('structure').order('updated_at', { ascending: false }).limit(1),
+    ])
     const attendance = (attData || []).map((a) => a.period_time)
+    const profileStructure =
+      profData && profData[0]?.structure === 'primary'
+        ? 'primary'
+        : profData && profData[0]?.structure === 'secondary'
+          ? 'secondary'
+          : null
 
     // 3. Overlay TODAY-ONLY changes from the dashboard popup. This never writes
     //    back to `slots`, so the weekly timetable stays untouched.
@@ -129,6 +135,7 @@ export async function GET(request: Request) {
         tz: TZ,
         epoch: Math.floor(Date.now() / 1000),
         structure,
+        profileStructure,
         alarm: false,
         alarm_message: null,
         updatedAt: new Date().toISOString(),
